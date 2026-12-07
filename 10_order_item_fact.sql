@@ -1,0 +1,161 @@
+-- Order item fact
+-- Initial load and incremental reconciliation
+-- Run after the Clean and dimension loads. Use a single writer for the fact.
+USE ROLE SYSADMIN;
+USE WAREHOUSE COMPUTE_WH;
+USE DATABASE SWIGGY_DB;
+
+ALTER SESSION SET ERROR_ON_NONDETERMINISTIC_MERGE = TRUE;
+
+CREATE TABLE IF NOT EXISTS CONSUMPTION_SCH.ORDER_ITEM_FACT (
+    ORDER_ID NUMBER NOT NULL,
+    ORDER_ITEM_ID NUMBER NOT NULL,
+    RESTAURANT_LOCATION_HK NUMBER,
+    RESTAURANT_HK NUMBER,
+    CUSTOMER_HK NUMBER,
+    MENU_DIM_HK NUMBER,
+    DATE_DIM_HK NUMBER,
+    QUANTITY NUMBER(10,2),
+    TRANSACTION_PRICE NUMBER(10,2),
+    SUBTOTAL NUMBER(10,2),
+    ORDER_STATUS STRING,
+    PAYMENT_METHOD STRING,
+    PRIMARY KEY (ORDER_ID, ORDER_ITEM_ID)
+);
+
+-- Check business and join keys before the MERGE can advance either stream.
+-- Snowflake standard table keys are informational. Duplicate join keys can multiply fact lines.
+EXECUTE IMMEDIATE $$
+DECLARE
+    duplicate_keys EXCEPTION (-20001, 'Duplicate Clean, current dimension or fact keys. Check the grouped keys in the preflight.');
+    duplicate_groups NUMBER;
+BEGIN
+    SELECT COUNT(*) INTO :duplicate_groups
+    FROM (
+        SELECT 1 FROM CLEAN_SCH.ORDER_ITEM
+        GROUP BY ORDER_ID_FK, ORDER_ITEM_ID HAVING COUNT(*) > 1
+        UNION ALL
+        SELECT 1 FROM CLEAN_SCH.ORDERS
+        WHERE ORDER_ID IS NOT NULL
+        GROUP BY ORDER_ID HAVING COUNT(*) > 1
+        UNION ALL
+        SELECT 1 FROM CONSUMPTION_SCH.RESTAURANT_LOCATION_DIM
+        WHERE CURRENT_FLAG
+        GROUP BY LOCATION_ID HAVING COUNT(*) > 1
+        UNION ALL
+        SELECT 1 FROM CONSUMPTION_SCH.RESTAURANT_DIM
+        WHERE IS_CURRENT
+        GROUP BY RESTAURANT_ID HAVING COUNT(*) > 1
+        UNION ALL
+        SELECT 1 FROM CONSUMPTION_SCH.CUSTOMER_DIM
+        WHERE IS_CURRENT
+        GROUP BY CUSTOMER_ID HAVING COUNT(*) > 1
+        UNION ALL
+        SELECT 1 FROM CONSUMPTION_SCH.MENU_DIM
+        WHERE IS_CURRENT
+        GROUP BY MENU_ID, RESTAURANT_ID_FK HAVING COUNT(*) > 1
+        UNION ALL
+        SELECT 1 FROM CONSUMPTION_SCH.DATE_DIM
+        GROUP BY CALENDAR_DATE HAVING COUNT(*) > 1
+        UNION ALL
+        SELECT 1 FROM CONSUMPTION_SCH.ORDER_ITEM_FACT
+        GROUP BY ORDER_ID, ORDER_ITEM_ID HAVING COUNT(*) > 1
+    );
+    IF (duplicate_groups > 0) THEN
+        RAISE duplicate_keys;
+    END IF;
+END;
+$$;
+
+-- Use FALSE for stream-driven loads. Set TRUE to reconcile every order after
+-- dimension-only corrections or to repair an incomplete fact load.
+SET SWIGGY_FACT_FULL_REFRESH = FALSE;
+
+MERGE INTO CONSUMPTION_SCH.ORDER_ITEM_FACT AS target
+USING (
+    WITH affected_orders AS (
+        -- Read update before and after images and deletes so the affected set includes former order keys.
+        SELECT ORDER_ID FROM CLEAN_SCH.ORDERS_STM WHERE ORDER_ID IS NOT NULL
+        UNION
+        SELECT ORDER_ID_FK FROM CLEAN_SCH.ORDER_ITEM_STM
+        UNION
+        SELECT ORDER_ID_FK FROM CLEAN_SCH.ORDER_ITEM
+        WHERE $SWIGGY_FACT_FULL_REFRESH
+           OR NOT EXISTS (SELECT 1 FROM CONSUMPTION_SCH.ORDER_ITEM_FACT)
+        UNION
+        SELECT ORDER_ID FROM CONSUMPTION_SCH.ORDER_ITEM_FACT
+        WHERE $SWIGGY_FACT_FULL_REFRESH
+    ),
+    affected_lines AS (
+        SELECT item.ORDER_ID_FK AS ORDER_ID, item.ORDER_ITEM_ID
+        FROM CLEAN_SCH.ORDER_ITEM AS item
+        JOIN affected_orders AS affected ON affected.ORDER_ID = item.ORDER_ID_FK
+        UNION
+        SELECT fact.ORDER_ID, fact.ORDER_ITEM_ID
+        FROM CONSUMPTION_SCH.ORDER_ITEM_FACT AS fact
+        JOIN affected_orders AS affected ON affected.ORDER_ID = fact.ORDER_ID
+    )
+    SELECT
+        line.ORDER_ID,
+        line.ORDER_ITEM_ID,
+        item.ORDER_ITEM_ID IS NULL AS ITEM_REMOVED,
+        location.RESTAURANT_LOCATION_HK,
+        restaurant.RESTAURANT_HK,
+        customer.CUSTOMER_HK,
+        menu.MENU_DIM_HK,
+        calendar.DATE_DIM_HK,
+        item.QUANTITY,
+        item.PRICE AS TRANSACTION_PRICE,
+        item.SUBTOTAL,
+        orders.STATUS AS ORDER_STATUS,
+        orders.PAYMENT_METHOD
+    FROM affected_lines AS line
+    LEFT JOIN CLEAN_SCH.ORDER_ITEM AS item
+        ON item.ORDER_ID_FK = line.ORDER_ID AND item.ORDER_ITEM_ID = line.ORDER_ITEM_ID
+    LEFT JOIN CLEAN_SCH.ORDERS AS orders
+        ON orders.ORDER_ID = item.ORDER_ID_FK
+    LEFT JOIN CONSUMPTION_SCH.RESTAURANT_DIM AS restaurant
+        ON restaurant.RESTAURANT_ID = orders.RESTAURANT_ID_FK AND restaurant.IS_CURRENT
+    LEFT JOIN CONSUMPTION_SCH.RESTAURANT_LOCATION_DIM AS location
+        ON location.LOCATION_ID = restaurant.LOCATION_ID_FK AND location.CURRENT_FLAG
+    LEFT JOIN CONSUMPTION_SCH.CUSTOMER_DIM AS customer
+        ON customer.CUSTOMER_ID = TO_VARCHAR(orders.CUSTOMER_ID_FK) AND customer.IS_CURRENT
+    LEFT JOIN CONSUMPTION_SCH.MENU_DIM AS menu
+        ON menu.MENU_ID = item.MENU_ID_FK
+        AND menu.RESTAURANT_ID_FK = orders.RESTAURANT_ID_FK
+        AND menu.IS_CURRENT
+    LEFT JOIN CONSUMPTION_SCH.DATE_DIM AS calendar
+        ON calendar.CALENDAR_DATE = TO_DATE(orders.ORDER_DATE)
+) AS source
+ON target.ORDER_ID = source.ORDER_ID AND target.ORDER_ITEM_ID = source.ORDER_ITEM_ID
+WHEN MATCHED AND source.ITEM_REMOVED THEN DELETE
+WHEN MATCHED AND (
+    target.RESTAURANT_LOCATION_HK IS DISTINCT FROM source.RESTAURANT_LOCATION_HK
+    OR target.RESTAURANT_HK IS DISTINCT FROM source.RESTAURANT_HK
+    OR target.CUSTOMER_HK IS DISTINCT FROM source.CUSTOMER_HK
+    OR target.MENU_DIM_HK IS DISTINCT FROM source.MENU_DIM_HK
+    OR target.DATE_DIM_HK IS DISTINCT FROM source.DATE_DIM_HK
+    OR target.QUANTITY IS DISTINCT FROM source.QUANTITY
+    OR target.TRANSACTION_PRICE IS DISTINCT FROM source.TRANSACTION_PRICE
+    OR target.SUBTOTAL IS DISTINCT FROM source.SUBTOTAL
+    OR target.ORDER_STATUS IS DISTINCT FROM source.ORDER_STATUS
+    OR target.PAYMENT_METHOD IS DISTINCT FROM source.PAYMENT_METHOD
+) THEN UPDATE SET
+    target.RESTAURANT_LOCATION_HK = source.RESTAURANT_LOCATION_HK,
+    target.RESTAURANT_HK = source.RESTAURANT_HK,
+    target.CUSTOMER_HK = source.CUSTOMER_HK,
+    target.MENU_DIM_HK = source.MENU_DIM_HK,
+    target.DATE_DIM_HK = source.DATE_DIM_HK,
+    target.QUANTITY = source.QUANTITY,
+    target.TRANSACTION_PRICE = source.TRANSACTION_PRICE,
+    target.SUBTOTAL = source.SUBTOTAL,
+    target.ORDER_STATUS = source.ORDER_STATUS,
+    target.PAYMENT_METHOD = source.PAYMENT_METHOD
+WHEN NOT MATCHED AND NOT source.ITEM_REMOVED THEN INSERT (
+    ORDER_ID, ORDER_ITEM_ID, RESTAURANT_LOCATION_HK, RESTAURANT_HK, CUSTOMER_HK,
+    MENU_DIM_HK, DATE_DIM_HK, QUANTITY, TRANSACTION_PRICE, SUBTOTAL, ORDER_STATUS, PAYMENT_METHOD
+) VALUES (
+    source.ORDER_ID, source.ORDER_ITEM_ID, source.RESTAURANT_LOCATION_HK, source.RESTAURANT_HK,
+    source.CUSTOMER_HK, source.MENU_DIM_HK, source.DATE_DIM_HK, source.QUANTITY,
+    source.TRANSACTION_PRICE, source.SUBTOTAL, source.ORDER_STATUS, source.PAYMENT_METHOD
+);

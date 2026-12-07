@@ -1,0 +1,15 @@
+*.csv
+*.tsv
+*.code-workspace
+.vscode/
+.env
+.env.*
+.snowflake/
+connections.toml
+*.pem
+*.p8
+*.key
+data/
+exports/
+upload_delta.sql
+test.sql
